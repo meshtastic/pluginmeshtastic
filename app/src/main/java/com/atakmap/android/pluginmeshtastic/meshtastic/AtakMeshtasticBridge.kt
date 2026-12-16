@@ -256,8 +256,8 @@ class AtakMeshtasticBridge(
     private fun notifyConfigUpdated() {
         dropDownReceiver?.let { receiver ->
             try {
-                val method = receiver::class.java.getMethod("onConfigUpdated")
-                method.invoke(receiver)
+                // Direct call: looking the method up by name fails once R8 renames it.
+                (receiver as? com.atakmap.android.pluginmeshtastic.MeshtasticDropDownReceiver)?.onConfigUpdated()
             } catch (_: NoSuchMethodException) {
                 // Receiver doesn't care — silently skip.
             } catch (e: Exception) {
@@ -272,8 +272,8 @@ class AtakMeshtasticBridge(
     private fun notifyDeviceNameUpdated() {
         dropDownReceiver?.let { receiver ->
             try {
-                val method = receiver::class.java.getMethod("onDeviceNameUpdated")
-                method.invoke(receiver)
+                // Direct call: looking the method up by name fails once R8 renames it.
+                (receiver as? com.atakmap.android.pluginmeshtastic.MeshtasticDropDownReceiver)?.onDeviceNameUpdated()
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to notify DropDownReceiver of device name update", e)
             }
