@@ -14,6 +14,7 @@ object MeshProtos {
     
     // Port numbers for ATAK integration
     const val PORTNUMS_ATAK_PLUGIN = 72
+    const val PORTNUMS_ATAK_PLUGIN_V2 = 78  // TAKPacketV2 + zstd (TAKPacket-SDK), firmware 2.8+
     const val PORTNUMS_ATAK_FORWARDER = 257
     const val PORTNUMS_ADMIN = 6  // Admin app for configuration
     const val PORTNUMS_ROUTING_APP = 5  // Routing app for routing messages
@@ -390,6 +391,28 @@ object MeshProtos {
         )
     }
     
+    /**
+     * Port 78 packet carrying a TAKPacket-SDK wire payload (a single frame or one fragment).
+     */
+    fun createAtakPluginV2Packet(
+        data: ByteArray,
+        destNode: UInt? = null,
+        fromNode: UInt? = null,
+        wantAck: Boolean = true
+    ): DataPacket {
+        return DataPacket(
+            to = destNode ?: NODENUM_BROADCAST.toUInt(),
+            from = fromNode,
+            id = DataPacket.generatePacketId().toUInt(),
+            bytes = data,
+            portNum = PORTNUMS_ATAK_PLUGIN_V2,
+            channel = 0,
+            hopLimit = 3,
+            wantAck = wantAck,
+            wantResponse = false
+        )
+    }
+
     fun createAtakPluginPacket(
         data: ByteArray, 
         destNode: UInt? = null, 

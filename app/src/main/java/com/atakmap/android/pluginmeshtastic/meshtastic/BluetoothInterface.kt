@@ -67,6 +67,10 @@ class BluetoothInterface(
     // Flag to track if fromNum has changed (like official app)
     @Volatile
     private var fromNumChanged = false
+    // Android GATT runs one operation at a time. A read asked for while a write is in
+    // flight (or the reverse) is refused, so remember it and run it when the other ends.
+    @Volatile private var readPending = false
+    @Volatile private var retryWrite: ByteArray? = null
     
     // Track if we're doing the initial read
     private var isDoingInitialRead = false
@@ -83,9 +87,21 @@ class BluetoothInterface(
                         
                         when (bondState) {
                             BluetoothDevice.BOND_BONDED -> {
-                                Log.i(TAG, "Pairing successful, connecting to GATT")
-                                // After pairing, use direct connection (auto-connect=false)
-                                bluetoothGatt = device.connectGatt(context, false, gattCallback)
+                                if (bluetoothGatt != null) {
+                                    // Pairing was triggered by our first read on a link that is
+                                    // already up. Opening a second GATT here ran every callback
+                                    // twice and stalled the connection: carry on with this one.
+                                    Log.i(TAG, "Pairing successful, resuming on the existing connection")
+                                    scope.launch {
+                                        delay(500)
+                                        isReading = false
+                                        if (fromRadioCharacteristic != null) readFromRadio()
+                                    }
+                                } else {
+                                    Log.i(TAG, "Pairing successful, connecting to GATT")
+                                    // After pairing, use direct connection (auto-connect=false)
+                                    bluetoothGatt = device.connectGatt(context, false, gattCallback)
+                                }
                             }
                             BluetoothDevice.BOND_NONE -> {
                                 Log.w(TAG, "Pairing failed or bond removed")
@@ -214,6 +230,10 @@ class BluetoothInterface(
             } else {
                 Log.w(TAG, "Read failed - status: $status")
             }
+            // The read chain has ended: let any write that was waiting for it go out.
+            if (!isReading) {
+                scope.launch { processWriteQueueSafe() }
+            }
         }
         
         override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
@@ -280,6 +300,12 @@ class BluetoothInterface(
                     readFromRadio()
                 }
                 
+                // A fromNum notification arrived mid-write: read now, the queue resumes after.
+                if (readPending && !isFirstSend) {
+                    readPending = false
+                    readFromRadio()
+                }
+
                 // Continue processing the write queue
                 scope.launch {
                     processWriteQueueSafe()
@@ -618,8 +644,16 @@ class BluetoothInterface(
             Log.d(TAG, "Reading from radio")
             val success = bluetoothGatt?.readCharacteristic(characteristic) == true
             if (!success) {
-                Log.w(TAG, "Failed to initiate read from radio")
+                Log.w(TAG, "Read refused (GATT busy), will retry after the current write")
                 isReading = false
+                readPending = true
+                if (!isWriting) {
+                    // Nothing in flight to wake us up: retry shortly.
+                    scope.launch {
+                        delay(100)
+                        if (readPending && !isReading) { readPending = false; readFromRadio() }
+                    }
+                }
             }
         } ?: run {
             Log.w(TAG, "fromRadioCharacteristic is null")
@@ -628,7 +662,10 @@ class BluetoothInterface(
     
     
     fun sendToRadio(data: ByteArray) {
-        if (_connectionState.value != ConnectionState.CONFIGURED) {
+        // Once the characteristics are known a packet can wait in the queue while the
+        // initial read finishes; before that there is nowhere to send it.
+        if (_connectionState.value != ConnectionState.CONFIGURED &&
+            !(_connectionState.value == ConnectionState.CONNECTED && toRadioCharacteristic != null)) {
             Log.w(TAG, "Not ready to send, state: ${_connectionState.value}")
             return
         }
@@ -650,12 +687,13 @@ class BluetoothInterface(
     private suspend fun processWriteQueueSafe() {
         writeMutex.withLock {
             // Allow writes in both CONNECTED and CONFIGURED states to support configuration
-            if (isWriting || writeQueue.isEmpty() || 
+            if (isWriting || isReading || (writeQueue.isEmpty() && retryWrite == null) || 
                 (_connectionState.value != ConnectionState.CONFIGURED && _connectionState.value != ConnectionState.CONNECTED)) {
                 return@withLock
             }
             
-            val data = writeQueue.poll() ?: return@withLock
+            val data = retryWrite ?: writeQueue.poll() ?: return@withLock
+            retryWrite = null
             
             toRadioCharacteristic?.let { characteristic ->
                 isWriting = true
@@ -664,8 +702,13 @@ class BluetoothInterface(
                 if (success) {
                     Log.d(TAG, "Write initiated for ${data.size} bytes")
                 } else {
-                    Log.w(TAG, "Write failed, dropping packet")
+                    Log.w(TAG, "Write refused (GATT busy), will retry")
                     isWriting = false
+                    retryWrite = data
+                    scope.launch {
+                        delay(100)
+                        processWriteQueueSafe()
+                    }
                 }
             } ?: run {
                 Log.w(TAG, "toRadioCharacteristic is null")

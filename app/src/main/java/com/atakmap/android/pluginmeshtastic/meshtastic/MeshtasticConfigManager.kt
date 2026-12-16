@@ -60,7 +60,27 @@ class MeshtasticConfigManager(
     private var sessionKey: ByteString? = null
     
     // Current device configuration (populated by config responses)
-    private var currentDeviceConfig: ConfigProtos.Config? = null
+    // The device sends one Config message per section; keep the latest of each.
+    private class ConfigSections {
+        private val sections = java.util.concurrent.ConcurrentHashMap<ConfigProtos.Config.PayloadVariantCase, ConfigProtos.Config>()
+        fun put(config: ConfigProtos.Config) { sections[config.payloadVariantCase] = config }
+        private fun get(c: ConfigProtos.Config.PayloadVariantCase) = sections[c] ?: ConfigProtos.Config.getDefaultInstance()
+        fun hasDevice() = sections.containsKey(ConfigProtos.Config.PayloadVariantCase.DEVICE)
+        fun hasLora() = sections.containsKey(ConfigProtos.Config.PayloadVariantCase.LORA)
+        fun hasPosition() = sections.containsKey(ConfigProtos.Config.PayloadVariantCase.POSITION)
+        val device: ConfigProtos.Config.DeviceConfig get() = get(ConfigProtos.Config.PayloadVariantCase.DEVICE).device
+        val lora: ConfigProtos.Config.LoRaConfig get() = get(ConfigProtos.Config.PayloadVariantCase.LORA).lora
+        val position: ConfigProtos.Config.PositionConfig get() = get(ConfigProtos.Config.PayloadVariantCase.POSITION).position
+        val display: ConfigProtos.Config.DisplayConfig get() = get(ConfigProtos.Config.PayloadVariantCase.DISPLAY).display
+        val power: ConfigProtos.Config.PowerConfig get() = get(ConfigProtos.Config.PayloadVariantCase.POWER).power
+        val bluetooth: ConfigProtos.Config.BluetoothConfig get() = get(ConfigProtos.Config.PayloadVariantCase.BLUETOOTH).bluetooth
+        val network: ConfigProtos.Config.NetworkConfig get() = get(ConfigProtos.Config.PayloadVariantCase.NETWORK).network
+    }
+    private var currentDeviceConfig: ConfigSections? = null
+    private var primaryChannelPsk: ByteString? = null
+    /** True once this connection's configuration has been checked against the TAK settings. */
+    @Volatile private var takAnalysisDone = false
+    private var configRefetchAttempts = 0
     private var currentModuleConfigs: MutableMap<String, ModuleConfigProtos.ModuleConfig> = mutableMapOf()
     private var currentDeviceMetadata: GeeksvilleMeshProtos.DeviceMetadata? = null
     private var deviceMetadataRequestTime: Long = 0
@@ -86,6 +106,10 @@ class MeshtasticConfigManager(
      * Start configuration process after BLE connection is established
      */
     fun startConfiguration() {
+        if (meshtasticManager.isLockdownGated()) {
+            Log.i(TAG, "Device is locked; configuration deferred until it is unlocked")
+            return
+        }
         Log.i(TAG, "Starting TAK configuration process")
         _configState.value = ConfigurationState.RETRIEVING
         
@@ -117,8 +141,17 @@ class MeshtasticConfigManager(
         if (configCompleteId == CONFIG_REQUEST_NONCE) {
             when (_configState.value) {
                 ConfigurationState.WAITING_FOR_CONFIG -> {
-                    Log.i(TAG, "Config request complete, now reading existing configuration")
-                    readExistingConfiguration()
+                    if (currentDeviceConfig == null) {
+                        Log.i(TAG, "Config request complete, now reading existing configuration")
+                        readExistingConfiguration()
+                    } else if (takAnalysisDone) {
+                        // A repeat download on a connection that was already checked.
+                        _configState.value = ConfigurationState.CONFIGURED
+                    } else {
+                        // The download already carried every section; the caller
+                        // analyzes it next, so there is nothing more to fetch.
+                        Log.i(TAG, "Config request complete, configuration already received")
+                    }
                 }
                 ConfigurationState.UNCONFIGURED -> {
                     // This can happen if we reconnected before config started
@@ -303,11 +336,10 @@ class MeshtasticConfigManager(
     /**
      * Handle ACK received for admin message
      */
-    fun handleAdminAck(packetId: UInt) {
-        pendingAcks[packetId]?.let { pendingMsg ->
-            Log.i(TAG, "Received ACK for admin packet $packetId (${pendingMsg.messageType})")
-            pendingAcks.remove(packetId)
-        }
+    fun handleAdminAck(packetId: UInt): Boolean {
+        val pendingMsg = pendingAcks.remove(packetId) ?: return false
+        Log.i(TAG, "Received ACK for admin packet $packetId (${pendingMsg.messageType})")
+        return true
     }
 
     /**
@@ -455,7 +487,7 @@ class MeshtasticConfigManager(
         }.build()
 
         sendAdminMessage(adminMsg, needsAck = true)
-        Log.i(TAG, "Channel config sent: PSK=${psk}, Name=TAK, Role=PRIMARY")
+        Log.i(TAG, "Channel config sent: PSK=${psk.size} bytes, Name=TAK, Role=PRIMARY")
     }
 
     
@@ -582,7 +614,7 @@ class MeshtasticConfigManager(
      */
     fun handleConfigResponse(config: ConfigProtos.Config) {
         Log.i(TAG, "Received Config response - processing...")
-        currentDeviceConfig = config
+        (currentDeviceConfig ?: ConfigSections().also { currentDeviceConfig = it }).put(config)
         
         Log.i(TAG, "Config response contains:")
         if (config.hasDevice()) Log.i(TAG, "  - Device config")
@@ -624,6 +656,9 @@ class MeshtasticConfigManager(
      */
     fun handleChannelResponse(channel: ChannelProtos.Channel) {
         Log.i(TAG, "Received Channel response - channel ${channel.index}")
+        if (channel.role == ChannelProtos.Channel.Role.PRIMARY) {
+            primaryChannelPsk = channel.settings.psk
+        }
         if (channel.hasSettings()) {
             val settings = channel.settings
             Log.i(TAG, "Channel name: ${settings.name}")
@@ -656,6 +691,28 @@ class MeshtasticConfigManager(
      * Analyze what needs to be changed for TAK optimization
      */
     fun analyzeTakConfigurationNeeds() {
+        if (meshtasticManager.isLockdownGated()) {
+            Log.i(TAG, "Device is locked; not analyzing redacted configuration")
+            return
+        }
+        if (takAnalysisDone) {
+            Log.d(TAG, "TAK configuration already checked for this connection")
+            return
+        }
+        // Never decide what to write from a partial download (a reconnect can cut one
+        // short): ask for the configuration again and look at the complete copy.
+        val sections = currentDeviceConfig
+        if (sections == null || !sections.hasDevice() || !sections.hasLora() || !sections.hasPosition()) {
+            if (configRefetchAttempts++ < 2) {
+                Log.w(TAG, "Configuration download was incomplete, requesting it again before changing anything")
+                meshtasticManager.sendConfigRequest()
+            } else {
+                Log.e(TAG, "Device did not send a complete configuration; leaving its settings alone")
+                _configState.value = ConfigurationState.ERROR
+            }
+            return
+        }
+        takAnalysisDone = true
         Log.i(TAG, "Analyzing current configuration for TAK optimization")
 
         
@@ -751,14 +808,19 @@ class MeshtasticConfigManager(
             }
         }
 
+        // Position, power, Bluetooth, display and network are deliberately left as the
+        // device has them, so they must not count as pending changes either: that
+        // re-ran the configuration on every connection.
         needsPositionConfig = false
         needsPowerConfig = false
         needsBluetoothConfig = false
         needsDisplayConfig = false
         needsNetworkConfig = false
+        changes.remove("Position settings")
         if (changes.isEmpty()) {
             Log.i(TAG, "Device is already TAK-optimized, no changes needed")
             _configState.value = ConfigurationState.CONFIGURED
+            applyChannelPasswordIfNeeded()
         } else {
             Log.i(TAG, "TAK optimization needed for: ${changes.joinToString(", ")}")
             startSelectiveTakConfiguration(
@@ -812,7 +874,7 @@ class MeshtasticConfigManager(
                     // Don't mark as configured yet - wait for post-reboot configs
                 } else {
                     // Configure channel (only if no reboot expected)
-                    configureTakChannel()
+                    applyChannelPasswordIfNeeded()
                     _configState.value = ConfigurationState.CONFIGURED
                     Log.i(TAG, "Selective TAK configuration complete")
                 }
@@ -1369,6 +1431,26 @@ class MeshtasticConfigManager(
     fun setChannelPassword(password: String) {
         channelPassword = password
         Log.i(TAG, "Channel password updated (${password.length} characters)")
+        // Saved while connected: write it now rather than at the next connection.
+        if (takAnalysisDone && _configState.value != ConfigurationState.CONFIGURING) {
+            applyChannelPasswordIfNeeded()
+        }
+    }
+
+    /** Write the channel key to the device if it differs from the saved password's key. */
+    private fun applyChannelPasswordIfNeeded() {
+        val password = getCurrentChannelPassword()
+        if (password.isNullOrEmpty() || meshtasticManager.isLockdownGated()) return
+        val wanted = ByteString.copyFrom(generatePskFromPassword(password))
+        if (wanted == primaryChannelPsk) {
+            Log.i(TAG, "Device channel key already matches the saved password")
+            return
+        }
+        Log.i(TAG, "Device channel key differs from the saved password, updating the device")
+        scope.launch {
+            configureTakChannel()
+            primaryChannelPsk = wanted
+        }
     }
     
     

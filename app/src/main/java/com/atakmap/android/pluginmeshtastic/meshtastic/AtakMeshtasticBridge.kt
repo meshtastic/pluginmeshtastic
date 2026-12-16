@@ -44,6 +44,12 @@ class AtakMeshtasticBridge(
         // Connection types
         private const val CONNECTION_TYPE_BLUETOOTH = "bluetooth"
         private const val CONNECTION_TYPE_USB = "usb"
+
+        // TAK V2 fragment burst pacing
+        private const val FRAGMENT_GAP_MS = 150L
+        private const val QUEUE_POLL_MS = 250L
+        private const val QUEUE_REFRESH_MS = 2000L
+        private const val QUEUE_WAIT_LIMIT_MS = 30000L
         
         // Routing error messages for user display
         private val ROUTING_ERROR_MESSAGES = mapOf(
@@ -135,12 +141,21 @@ class AtakMeshtasticBridge(
     interface AtakForwarderHandler {
         fun handleAtakForwarder(data: ByteArray, fromNode: String?)
     }
+
+    /** A complete CoT event received as TAKPacketV2 on port 78, rebuilt as CoT XML. */
+    interface TakV2Handler {
+        fun handleCot(cotXml: String, fromNode: String?)
+    }
     
     private val cotHandlers = mutableListOf<CoTHandler>()
     private val chatHandlers = mutableListOf<ChatHandler>()
     private val pluginHandlers = mutableListOf<PluginDataHandler>()
     private val takPacketHandlers = mutableListOf<TakPacketHandler>()
     private val atakForwarderHandlers = mutableListOf<AtakForwarderHandler>()
+    private val takV2Handlers = mutableListOf<TakV2Handler>()
+
+    // TAKPacket-SDK codec for ATAK_PLUGIN_V2 (port 78)
+    private val takV2Codec = TakV2Codec()
     
     // Connection settings
     private var autoConnectBluetooth = false
@@ -452,8 +467,115 @@ class AtakMeshtasticBridge(
     /** Lockdown coordinator surface for the UI (state flow + actions). */
     fun getLockdownCoordinator(): LockdownCoordinator? = meshtasticManager?.lockdownCoordinator
 
-    fun submitLockdownPassphrase(passphrase: String, boots: Int, hours: Int) {
-        meshtasticManager?.lockdownCoordinator?.submitPassphrase(passphrase, boots, hours)
+    /**
+     * Unlock a locked device, or turn lockdown on when the device reports it off.
+     * @return null when sent, otherwise why the input was refused.
+     */
+    fun submitLockdownPassphrase(passphrase: String, boots: Int, hours: Int, sessionSeconds: Int): String? {
+        val coordinator = meshtasticManager?.lockdownCoordinator ?: return "Not connected"
+        return coordinator.submitPassphrase(passphrase, boots, hours, sessionSeconds)
+    }
+
+    /**
+     * Turn lockdown off; the device verifies the passphrase, decrypts its storage and reboots.
+     * @return null when sent, otherwise why the input was refused.
+     */
+    fun disableLockdown(passphrase: String): String? {
+        val coordinator = meshtasticManager?.lockdownCoordinator ?: return "Not connected"
+        return coordinator.disableLockdown(passphrase)
+    }
+
+    /** The operator dismissed a lockdown failure prompt. */
+    fun dismissLockdownFailure() {
+        meshtasticManager?.lockdownCoordinator?.dismissFailure()
+    }
+
+    /** True while a lockdown device has not authorized this connection (nothing can be sent). */
+    fun isLockdownGated(): Boolean = meshtasticManager?.isLockdownGated() ?: false
+
+    /** Whether the connected firmware speaks TAKPacketV2 on port 78 (2.8+). */
+    fun supportsTakV2(): Boolean = meshtasticManager?.supportsTakV2() ?: false
+
+    /**
+     * Send one CoT event as TAKPacketV2 on ATAK_PLUGIN_V2 (port 78), using TAKPacket-SDK
+     * to convert and compress it. An event too large for one LoRa frame goes out as a
+     * fragment burst, paced against the radio's transmit queue.
+     */
+    fun sendCotV2(cotXml: String, onResult: ((Boolean) -> Unit)?) {
+        val manager = meshtasticManager
+        if (manager == null) {
+            onResult?.invoke(false)
+            return
+        }
+        if (!isPskConfigured()) {
+            scope.launch(Dispatchers.Main) {
+                Toast.makeText(context,
+                    "Meshtastic node not ready: Please configure a channel password in Settings before sending messages",
+                    Toast.LENGTH_LONG).show()
+            }
+            Log.w(TAG, "Attempted to send TAK V2 message without PSK configured")
+            onResult?.invoke(false)
+            return
+        }
+        scope.launch(Dispatchers.Default) {
+            try {
+                takV2Codec.configure(manager.primaryChannelUsesAead(), manager.getLoraConfig()?.modemPreset)
+                val encoded = takV2Codec.encode(cotXml)
+                val frames = encoded.frames ?: emptyList()
+                when (if (frames.isEmpty()) null else encoded.outcome) {
+                    org.meshtastic.tak.MeshEncodeResult.Outcome.SINGLE_FRAME -> {
+                        Log.i(TAG, "TAK V2: sending ${frames[0].size} bytes on port 78" +
+                            if (encoded.remarksStripped) " (remarks dropped to fit)" else "")
+                        manager.sendAtakPluginV2Message(frames[0], null, wantAck = true) { result ->
+                            if (!result.success) Log.w(TAG, "TAK V2 send failed: ${result.errorReason}")
+                            onResult?.invoke(result.success)
+                        }
+                    }
+                    org.meshtastic.tak.MeshEncodeResult.Outcome.FRAGMENTED -> {
+                        Log.i(TAG, "TAK V2: sending ${frames.size} fragments on port 78")
+                        var allQueued = true
+                        for (frame in frames) {
+                            awaitTransmitQueueRoom(manager)
+                            var queued = true
+                            // No per-fragment ack: the burst carries its own repair fragments.
+                            manager.sendAtakPluginV2Message(frame, null, wantAck = false) { result ->
+                                if (!result.success) queued = false
+                            }
+                            if (!queued) {
+                                allQueued = false
+                                break
+                            }
+                            delay(FRAGMENT_GAP_MS)
+                        }
+                        onResult?.invoke(allQueued)
+                    }
+                    else -> {
+                        Log.w(TAG, "TAK V2: CoT not sent (${encoded.outcome})")
+                        scope.launch(Dispatchers.Main) {
+                            Toast.makeText(context, "CoT too large to send over the mesh", Toast.LENGTH_SHORT).show()
+                        }
+                        onResult?.invoke(false)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "TAK V2: failed to encode CoT", e)
+                onResult?.invoke(false)
+            }
+        }
+    }
+
+    /** Wait until the radio reports room in its transmit queue, or give up after a while. */
+    private suspend fun awaitTransmitQueueRoom(manager: MeshtasticManager) {
+        var waited = 0L
+        while (waited < QUEUE_WAIT_LIMIT_MS) {
+            val (free, max) = manager.getQueueInfo()
+            // max == 0: the radio has not reported its queue yet, so there is nothing to pace against.
+            if (max == 0u || free > 1u) return
+            delay(QUEUE_POLL_MS)
+            waited += QUEUE_POLL_MS
+            if (waited % QUEUE_REFRESH_MS == 0L) manager.requestQueueStatus()
+        }
+        Log.w(TAG, "TAK V2: transmit queue still full after ${QUEUE_WAIT_LIMIT_MS}ms, sending anyway")
     }
 
     fun lockNow() {
@@ -821,6 +943,13 @@ class AtakMeshtasticBridge(
     }
     
     /**
+     * Register handler for CoT events received as TAKPacketV2 (port 78)
+     */
+    fun registerTakV2Handler(handler: TakV2Handler) {
+        takV2Handlers.add(handler)
+    }
+
+    /**
      * Register ATAK Forwarder message handler
      */
     fun registerAtakForwarderHandler(handler: AtakForwarderHandler) {
@@ -913,6 +1042,26 @@ class AtakMeshtasticBridge(
         }
     }
     
+    /**
+     * Handle incoming ATAK Plugin V2 message (port 78): a TAKPacket-SDK wire payload.
+     */
+    override fun onAtakPluginV2Message(data: ByteArray, fromNode: String?) {
+        takV2Codec.configure(
+            meshtasticManager?.primaryChannelUsesAead() ?: false,
+            meshtasticManager?.getLoraConfig()?.modemPreset
+        )
+        // null: a fragment of an event that is not complete yet, or undecodable.
+        val cotXml = takV2Codec.decode(data) ?: return
+        Log.i(TAG, "TAK V2: received CoT from $fromNode (${data.size} wire bytes, ${cotXml.length} chars)")
+        takV2Handlers.forEach { handler ->
+            try {
+                handler.handleCot(cotXml, fromNode)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error in TAK V2 handler", e)
+            }
+        }
+    }
+
     /**
      * Handle incoming ATAK Plugin message (port 72)
      */

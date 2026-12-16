@@ -185,7 +185,9 @@ public class PluginMeshtastic implements IPlugin,
             meshtasticBridge.shutdown();
         }
 
-        CommsMapComponent.getInstance().registerPreSendProcessor(null);
+        // Registering null does not clear it, and a stale processor blocks the next
+        // instance of the plugin from registering (ATAK keeps the first one).
+        CommsMapComponent.getInstance().unregisterPreSendProcessor(this);
 
     }
 
@@ -240,6 +242,14 @@ public class PluginMeshtastic implements IPlugin,
             }
         });
         
+        // Register handler for CoT received as TAKPacketV2 (port 78, firmware 2.8+)
+        meshtasticBridge.registerTakV2Handler(new AtakMeshtasticBridge.TakV2Handler() {
+            @Override
+            public void handleCot(String cotXml, String fromNode) {
+                dispatchCotV2(cotXml, fromNode);
+            }
+        });
+
         // Register ATAK Forwarder handler for chunked CoT messages (port 257)  
         meshtasticBridge.registerAtakForwarderHandler(new AtakMeshtasticBridge.AtakForwarderHandler() {
             @Override
@@ -299,6 +309,83 @@ public class PluginMeshtastic implements IPlugin,
             Log.e(TAG, "Error dispatching CoT message", e);
             Log.e(TAG, "Problematic CoT XML: " + cotXml);
         }
+    }
+
+    /**
+     * Process an incoming CoT event that arrived as TAKPacketV2 on port 78. TAKPacket-SDK
+     * has already rebuilt the CoT XML, including its time, start and stale.
+     */
+    private void dispatchCotV2(String cotXml, String fromNode) {
+        try {
+            CotEvent cotEvent = CotEvent.parse(cotXml);
+            if (cotEvent == null || !cotEvent.isValid()) {
+                Log.e(TAG, "Invalid TAK V2 CoT from " + fromNode + ": " + cotXml);
+                return;
+            }
+            // Never let the mesh move or overwrite our own marker.
+            if (mapView != null && mapView.getSelfMarker() != null
+                    && mapView.getSelfMarker().getUID().equals(cotEvent.getUID())) {
+                Log.d(TAG, "Ignoring TAK V2 CoT carrying our own UID");
+                return;
+            }
+            Log.i(TAG, "TAK V2 CoT from " + fromNode + ": type=" + cotEvent.getType() + ", uid=" + cotEvent.getUID());
+            CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+        } catch (Exception e) {
+            Log.e(TAG, "Error dispatching TAK V2 CoT", e);
+        }
+    }
+
+    /**
+     * Send an outgoing CoT event as TAKPacketV2 on port 78. TAKPacket-SDK handles every
+     * CoT type (PLI, GeoChat, markers, shapes, routes, ...), so there is one path for all.
+     */
+    private void handleOutgoingCotV2(CotEvent cotEvent) {
+        final String cotType = cotEvent.getType();
+        final String cotUid = cotEvent.getUID();
+
+        if ("b-t-f-d".equals(cotType) || "b-t-f-r".equals(cotType)) {
+            Log.d(TAG, "Not sending GeoChat delivered/read receipt over the mesh");
+            return;
+        }
+
+        String cotXml = cotEvent.toString();
+        if (cotXml == null || cotXml.isEmpty()) {
+            Log.w(TAG, "CoT XML is empty, skipping");
+            return;
+        }
+
+        // ATAK hands the same chat event to the pre-send processor more than once.
+        if (cotType != null && cotType.startsWith("b-t-f")) {
+            final String messageKey = "v2:" + cotUid;
+            synchronized (recentlySentMessages) {
+                if (recentlySentMessages.contains(messageKey)) {
+                    Log.d(TAG, "Duplicate GeoChat, not sending again: " + cotUid);
+                    return;
+                }
+                recentlySentMessages.add(messageKey);
+                new java.util.Timer().schedule(new java.util.TimerTask() {
+                    @Override
+                    public void run() {
+                        synchronized (recentlySentMessages) {
+                            recentlySentMessages.remove(messageKey);
+                        }
+                    }
+                }, DUPLICATE_WINDOW_MS);
+            }
+        }
+
+        meshtasticBridge.sendCotV2(cotXml,
+            new kotlin.jvm.functions.Function1<Boolean, kotlin.Unit>() {
+                @Override
+                public kotlin.Unit invoke(Boolean success) {
+                    if (success) {
+                        Log.i(TAG, "TAK V2 CoT sent: type=" + cotType + ", uid=" + cotUid);
+                    } else {
+                        Log.w(TAG, "TAK V2 CoT not delivered: type=" + cotType + ", uid=" + cotUid);
+                    }
+                    return kotlin.Unit.INSTANCE;
+                }
+            });
     }
 
     /**
@@ -450,10 +537,23 @@ public class PluginMeshtastic implements IPlugin,
             return;
         }
         
+        // A lockdown device drops everything until this connection is unlocked.
+        if (meshtasticBridge.isLockdownGated()) {
+            Log.d(TAG, "Device is locked, skipping CoT processing");
+            return;
+        }
+
         String cotType = cotEvent.getType();
         String cotUid = cotEvent.getUID();
         
         Log.d(TAG, "Processing outgoing CoT: type=" + cotType + ", uid=" + cotUid);
+
+        // Firmware 2.8+ carries TAK traffic as TAKPacketV2 on port 78. Older firmware
+        // keeps the legacy TAKPacket (port 72) and forwarder (port 257) paths below.
+        if (meshtasticBridge.supportsTakV2()) {
+            handleOutgoingCotV2(cotEvent);
+            return;
+        }
         
         // Check if this is a PLI (Position Location Information) - self position report
         if (mapView != null && mapView.getSelfMarker() != null) {

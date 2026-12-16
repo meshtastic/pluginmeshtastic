@@ -24,6 +24,7 @@ import com.atakmap.android.dropdown.DropDown;
 import com.atakmap.android.dropdown.DropDownReceiver;
 import com.atakmap.android.maps.MapView;
 import com.atakmap.android.pluginmeshtastic.meshtastic.AtakMeshtasticBridge;
+import com.atakmap.android.pluginmeshtastic.meshtastic.LockdownAction;
 import com.atakmap.android.pluginmeshtastic.meshtastic.LockdownState;
 import com.atakmap.android.pluginmeshtastic.meshtastic.MeshtasticBleScanner;
 import com.atakmap.android.pluginmeshtastic.meshtastic.MeshtasticManager;
@@ -127,6 +128,7 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
     private Runnable backoffTickRunnable;
     private TextView lockdownStatusText;
     private Button lockNowButton;
+    private Button lockdownToggleButton;
     private LockdownState currentLockdownState = LockdownState.None.INSTANCE;
 
     public MeshtasticDropDownReceiver(MapView mapView, Context context, AtakMeshtasticBridge bridge) {
@@ -161,6 +163,11 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         if (lockNowButton != null) {
             lockNowButton.setOnClickListener(v -> confirmAndLockNow());
         }
+        lockdownToggleButton = templateView.findViewById(R.id.btn_lockdown_toggle);
+        if (lockdownToggleButton != null) {
+            lockdownToggleButton.setOnClickListener(v -> onLockdownToggleClicked());
+        }
+        updateLockdownButtons(currentLockdownState);
         meshtasticBridge.setLockdownListener(state -> uiHandler.post(() -> onLockdownState(state)));
     }
 
@@ -169,26 +176,38 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         if (lockdownStatusText != null) {
             lockdownStatusText.setText(formatLockdownStatus(state));
         }
+        updateLockdownButtons(state);
+
         if (state instanceof LockdownState.NeedsProvision) {
             dismissBackoffDialog();
-            showPassphraseDialog(true);
+            showPassphraseDialog(LockdownAction.PROVISION);
         } else if (state instanceof LockdownState.Locked) {
-            // Locked with any reason — auto-replay happens in the coordinator before we get
-            // here, so reaching this state means we need to prompt.
+            // Auto-replay of a cached passphrase happens in the coordinator before we get
+            // here, so reaching this state means the operator has to enter it.
             dismissBackoffDialog();
-            showPassphraseDialog(false);
-        } else if (state instanceof LockdownState.UnlockFailed) {
-            dismissBackoffDialog();
-            Toast.makeText(getMapView().getContext(), "Wrong passphrase", Toast.LENGTH_SHORT).show();
-            showPassphraseDialog(false);
-        } else if (state instanceof LockdownState.UnlockBackoff) {
+            showPassphraseDialog(LockdownAction.UNLOCK);
+        } else if (state instanceof LockdownState.Authenticating) {
             dismissPassphraseDialog();
-            int seconds = ((LockdownState.UnlockBackoff) state).getBackoffSeconds();
-            showBackoffDialog(seconds);
+            dismissBackoffDialog();
+        } else if (state instanceof LockdownState.UnlockFailed) {
+            LockdownAction action = ((LockdownState.UnlockFailed) state).getAction();
+            dismissBackoffDialog();
+            String msg = action == LockdownAction.PROVISION
+                    ? "Device refused the lockdown setup"
+                    : "Wrong passphrase";
+            Toast.makeText(getMapView().getContext(), msg, Toast.LENGTH_SHORT).show();
+            showPassphraseDialog(action);
+        } else if (state instanceof LockdownState.UnlockBackoff) {
+            LockdownState.UnlockBackoff b = (LockdownState.UnlockBackoff) state;
+            dismissPassphraseDialog();
+            showBackoffDialog(b.getBackoffSeconds(), b.getAction());
         } else if (state instanceof LockdownState.Unlocked) {
             dismissPassphraseDialog();
             dismissBackoffDialog();
             Toast.makeText(getMapView().getContext(), "Device unlocked", Toast.LENGTH_SHORT).show();
+        } else if (state instanceof LockdownState.Disabled) {
+            dismissPassphraseDialog();
+            dismissBackoffDialog();
         } else if (state instanceof LockdownState.LockNowAcknowledged) {
             dismissPassphraseDialog();
             dismissBackoffDialog();
@@ -197,87 +216,199 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         }
     }
 
+    /**
+     * The toggle button turns lockdown on when the device reports it off, off when this
+     * connection is unlocked, and reopens the passphrase prompt while locked. Lock Now is
+     * only honoured by the device on an unlocked connection.
+     */
+    private void updateLockdownButtons(LockdownState state) {
+        if (lockdownToggleButton != null) {
+            if (state instanceof LockdownState.Disabled) {
+                lockdownToggleButton.setText("Enable Lockdown");
+                lockdownToggleButton.setVisibility(View.VISIBLE);
+            } else if (state instanceof LockdownState.Unlocked) {
+                lockdownToggleButton.setText("Disable Lockdown");
+                lockdownToggleButton.setVisibility(View.VISIBLE);
+            } else if (state instanceof LockdownState.Locked
+                    || state instanceof LockdownState.NeedsProvision
+                    || state instanceof LockdownState.UnlockFailed) {
+                lockdownToggleButton.setText("Unlock Device");
+                lockdownToggleButton.setVisibility(View.VISIBLE);
+            } else {
+                lockdownToggleButton.setVisibility(View.GONE);
+            }
+        }
+        if (lockNowButton != null) {
+            lockNowButton.setVisibility(state instanceof LockdownState.Unlocked ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void onLockdownToggleClicked() {
+        LockdownState state = currentLockdownState;
+        if (state instanceof LockdownState.Disabled) {
+            showPassphraseDialog(LockdownAction.PROVISION);
+        } else if (state instanceof LockdownState.Unlocked) {
+            showPassphraseDialog(LockdownAction.DISABLE);
+        } else if (state instanceof LockdownState.NeedsProvision) {
+            showPassphraseDialog(LockdownAction.PROVISION);
+        } else if (state instanceof LockdownState.UnlockFailed) {
+            showPassphraseDialog(((LockdownState.UnlockFailed) state).getAction());
+        } else if (state instanceof LockdownState.Locked) {
+            showPassphraseDialog(LockdownAction.UNLOCK);
+        }
+    }
+
     private String formatLockdownStatus(LockdownState state) {
-        if (state instanceof LockdownState.None) return "Status: not locked";
+        if (state instanceof LockdownState.None) return "Status: not reported by this device";
+        if (state instanceof LockdownState.Disabled) return "Status: lockdown off";
         if (state instanceof LockdownState.NeedsProvision) return "Status: needs passphrase setup";
         if (state instanceof LockdownState.Locked) {
             String reason = ((LockdownState.Locked) state).getReason();
             return reason.isEmpty() ? "Status: locked" : ("Status: locked (" + reason + ")");
         }
-        if (state instanceof LockdownState.UnlockFailed) return "Status: wrong passphrase";
+        if (state instanceof LockdownState.Authenticating) {
+            LockdownAction action = ((LockdownState.Authenticating) state).getAction();
+            if (action == LockdownAction.PROVISION) return "Status: enabling lockdown…";
+            if (action == LockdownAction.DISABLE) return "Status: disabling lockdown (device will reboot)…";
+            return "Status: unlocking…";
+        }
+        if (state instanceof LockdownState.UnlockFailed) return "Status: passphrase rejected";
         if (state instanceof LockdownState.UnlockBackoff) {
             return "Status: rate-limited (" + ((LockdownState.UnlockBackoff) state).getBackoffSeconds() + "s)";
         }
         if (state instanceof LockdownState.Unlocked) {
             LockdownState.Unlocked u = (LockdownState.Unlocked) state;
             String exp = u.getValidUntilEpoch() > 0 ? (", until=" + u.getValidUntilEpoch()) : "";
-            return "Status: unlocked (boots=" + u.getBootsRemaining() + exp + ")";
+            return "Status: lockdown on, unlocked (boots=" + u.getBootsRemaining() + exp + ")";
         }
         if (state instanceof LockdownState.LockNowAcknowledged) return "Status: locking…";
         return "Status: unknown";
     }
 
-    private void showPassphraseDialog(boolean firstTime) {
+    private static TextView dialogLabel(Context ctx, String text) {
+        TextView label = new TextView(ctx);
+        label.setText(text);
+        return label;
+    }
+
+    private static EditText numberField(Context ctx, String initial) {
+        EditText field = new EditText(ctx);
+        field.setInputType(InputType.TYPE_CLASS_NUMBER);
+        field.setText(initial);
+        return field;
+    }
+
+    private static EditText passphraseField(Context ctx, String hint) {
+        EditText field = new EditText(ctx);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setHint(hint);
+        return field;
+    }
+
+    /**
+     * One dialog for the three passphrase actions: unlock a locked device, turn lockdown
+     * on (PROVISION), or turn it off (DISABLE).
+     */
+    private void showPassphraseDialog(final LockdownAction action) {
         if (passphraseDialog != null && passphraseDialog.isShowing()) return;
-        Context dlgCtx = getMapView().getContext();
+        final Context dlgCtx = getMapView().getContext();
         LinearLayout container = new LinearLayout(dlgCtx);
         container.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (16 * dlgCtx.getResources().getDisplayMetrics().density);
         container.setPadding(pad, pad, pad, pad);
 
-        if (firstTime) {
-            TextView hint = new TextView(dlgCtx);
-            hint.setText("First-time setup — pick a passphrase you can re-enter.");
-            container.addView(hint);
+        final boolean provision = action == LockdownAction.PROVISION;
+        final boolean disable = action == LockdownAction.DISABLE;
+
+        if (provision) {
+            container.addView(dialogLabel(dlgCtx,
+                    "Lockdown encrypts the device's stored settings and requires this passphrase "
+                    + "on every connection. Pick one you can re-enter.\n\n"
+                    + "Permanent: on supported hardware this also locks the debug port for good. "
+                    + "Turning lockdown off later does not undo that.\n"));
+        } else if (disable) {
+            container.addView(dialogLabel(dlgCtx,
+                    "Enter the passphrase to turn lockdown off. The device decrypts its storage "
+                    + "and reboots. A debug port that lockdown locked stays locked.\n"));
         }
 
-        final EditText passField = new EditText(dlgCtx);
-        passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        passField.setHint("Passphrase (1–32 chars)");
+        final EditText passField = passphraseField(dlgCtx, "Passphrase (up to 32 bytes)");
         container.addView(passField);
 
-        TextView bootsLabel = new TextView(dlgCtx);
-        bootsLabel.setText("Boots remaining (0 = firmware default)");
-        container.addView(bootsLabel);
-        final EditText bootsField = new EditText(dlgCtx);
-        bootsField.setInputType(InputType.TYPE_CLASS_NUMBER);
-        bootsField.setText("0");
-        container.addView(bootsField);
+        final EditText confirmField = provision ? passphraseField(dlgCtx, "Repeat passphrase") : null;
+        if (confirmField != null) container.addView(confirmField);
 
-        TextView hoursLabel = new TextView(dlgCtx);
-        hoursLabel.setText("Hours valid (0 = no time limit)");
-        container.addView(hoursLabel);
-        final EditText hoursField = new EditText(dlgCtx);
-        hoursField.setInputType(InputType.TYPE_CLASS_NUMBER);
-        hoursField.setText("0");
-        container.addView(hoursField);
+        final EditText bootsField;
+        final EditText hoursField;
+        final EditText sessionField;
+        if (!disable) {
+            container.addView(dialogLabel(dlgCtx, "Reboots before the passphrase is needed again (1–255, 0 = firmware default)"));
+            bootsField = numberField(dlgCtx, "0");
+            container.addView(bootsField);
+
+            container.addView(dialogLabel(dlgCtx, "Hours valid (0 = no time limit)"));
+            hoursField = numberField(dlgCtx, "0");
+            container.addView(hoursField);
+
+            container.addView(dialogLabel(dlgCtx, "Session length in minutes before re-entry (0 = no limit)"));
+            sessionField = numberField(dlgCtx, "0");
+            container.addView(sessionField);
+        } else {
+            bootsField = null;
+            hoursField = null;
+            sessionField = null;
+        }
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(dlgCtx);
+        scroll.addView(container);
+
+        String title = provision ? "Enable lockdown" : (disable ? "Disable lockdown" : "Unlock device");
+        String positive = provision ? "Enable" : (disable ? "Disable" : "Unlock");
 
         AlertDialog.Builder b = new AlertDialog.Builder(dlgCtx);
-        b.setTitle(firstTime ? "Set device passphrase" : "Unlock device");
-        b.setView(container);
-        b.setPositiveButton(firstTime ? "Set" : "Unlock", (d, w) -> {
+        b.setTitle(title);
+        b.setView(scroll);
+        b.setPositiveButton(positive, null); // wired below so a bad entry keeps the dialog open
+        b.setNegativeButton("Cancel", (d, w) -> meshtasticBridge.dismissLockdownFailure());
+        b.setCancelable(false);
+        final AlertDialog dialog = b.create();
+        passphraseDialog = dialog;
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String pass = passField.getText().toString();
-            if (pass.isEmpty() || pass.length() > 32) {
-                Toast.makeText(dlgCtx, "Passphrase must be 1–32 bytes", Toast.LENGTH_SHORT).show();
+            if (confirmField != null && !pass.equals(confirmField.getText().toString())) {
+                Toast.makeText(dlgCtx, "Passphrases do not match", Toast.LENGTH_SHORT).show();
                 return;
             }
-            int boots = parseIntOrZero(bootsField.getText().toString());
-            int hours = parseIntOrZero(hoursField.getText().toString());
-            meshtasticBridge.submitLockdownPassphrase(pass, boots, hours);
+            String error;
+            if (disable) {
+                error = meshtasticBridge.disableLockdown(pass);
+            } else {
+                int boots = parseIntOrZero(bootsField.getText().toString());
+                int hours = parseIntOrZero(hoursField.getText().toString());
+                long sessionSeconds = (long) parseIntOrZero(sessionField.getText().toString()) * 60L;
+                if (sessionSeconds > Integer.MAX_VALUE) sessionSeconds = Integer.MAX_VALUE;
+                error = meshtasticBridge.submitLockdownPassphrase(pass, boots, hours, (int) sessionSeconds);
+            }
+            if (error != null) {
+                Toast.makeText(dlgCtx, error, Toast.LENGTH_LONG).show();
+                return;
+            }
+            dialog.dismiss();
+            if (passphraseDialog == dialog) passphraseDialog = null;
         });
-        b.setNegativeButton("Cancel", null);
-        b.setCancelable(false);
-        passphraseDialog = b.create();
-        passphraseDialog.show();
     }
 
-    private void showBackoffDialog(int initialSeconds) {
+    private void showBackoffDialog(int initialSeconds, final LockdownAction action) {
         dismissBackoffDialog();
         Context dlgCtx = getMapView().getContext();
         AlertDialog.Builder b = new AlertDialog.Builder(dlgCtx);
         b.setTitle("Rate-limited");
         b.setCancelable(false);
-        b.setNegativeButton("Cancel", null);
+        b.setNegativeButton("Cancel", (d, w) -> {
+            dismissBackoffDialog();
+            meshtasticBridge.dismissLockdownFailure();
+        });
         backoffDialog = b.create();
         backoffDialog.setMessage("Too many attempts — retry in " + initialSeconds + "s");
         backoffDialog.show();
@@ -288,10 +419,9 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
                 remaining[0] -= 1;
                 if (remaining[0] <= 0) {
                     dismissBackoffDialog();
-                    // Re-prompt for passphrase once the backoff has elapsed; the firmware will
-                    // tell us again via LOCKDOWN_LOCKED if it's still locked.
+                    // Re-prompt once the backoff has elapsed.
                     if (currentLockdownState instanceof LockdownState.UnlockBackoff) {
-                        showPassphraseDialog(false);
+                        showPassphraseDialog(action);
                     }
                     return;
                 }
@@ -1244,7 +1374,13 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         if (shouldUpdateMetadata) {
             Log.d(TAG, "Calling updateDeviceMetadata() - shouldUpdateMetadata is true");
             updateDeviceMetadata();
-            metadataUpdateNeeded = false; // Reset flag after update
+            // The device sends its metadata and LoRa config a few seconds after the link
+            // comes up. Until both are in, keep refreshing; otherwise the fields stay on
+            // "Retrieving..." for the rest of the connection.
+            boolean linkUp = state == MeshtasticManager.ConnectionState.CONNECTED
+                    || state == MeshtasticManager.ConnectionState.CONFIGURED;
+            metadataUpdateNeeded = linkUp
+                    && (meshtasticBridge.getDeviceMetadata() == null || meshtasticBridge.getLoraConfig() == null);
         }
 
         // Update device metrics (always try to update when connected)

@@ -18,9 +18,13 @@ No standalone Meshtastic Android app required.
 - Direct BLE / USB-Serial PhoneAPI client (no IMeshService dependency)
 - One-tap TAK-optimized device config (SHORT_TURBO, LOCAL_ONLY, no telemetry, US region)
 - PSK channel setup from a password
-- ATAK port 72 + chunked port 257 with GZIP
+- TAK traffic as TAKPacketV2 on port 78 (firmware 2.8+), converted and zstd-compressed by
+  [TAKPacket-SDK](https://github.com/meshtastic/TAKPacket-SDK); oversize events go out as a fragment burst
+- Legacy fallback for firmware 2.7 and older: TAKPacket on port 72 + chunked GZIP on port 257
+  (both are still received on any firmware)
 - Auto-reconnect and queue-aware sending
-- Lockdown (MESHTASTIC_LOCKDOWN): passphrase provisioning, auto-replay on reconnect, Lock Now
+- Lockdown (firmware built with `-DMESHTASTIC_ENABLE_LOCKDOWN=1`): turn it on or off from the
+  Settings tab, unlock with auto-replay on reconnect, per-session time limit, Lock Now
 
 ## Architecture
 
@@ -39,23 +43,28 @@ Meshtastic Android app.
 
 ## Build
 
-Requires the ATAK CIV SDK (5.5+).
+Requires the ATAK CIV SDK (5.9), JDK 17 and the Android SDK (platform 35).
 
 ```
 cp template.local.properties local.properties   # fill sdk.dir + takdev.plugin
 ./gradlew :app:assembleCivDebug
+./gradlew :app:testCivDebugUnitTest
 ```
+
+To pick up newer Meshtastic protobufs: `scripts/sync-protos.sh /path/to/protobufs`.
 
 ## Troubleshooting
 
 - Stuck on "Connecting…": confirm the radio is on and not paired to the Meshtastic Android app or another client (BLE allows only one).
 - Region wrong after auto-config: the plugin defaults to US. Edit `MeshtasticConfigManager.setRegion(...)` to change.
 - Lockdown device wants a passphrase: the dialog appears the first time; the plugin caches it (encrypted) per BLE MAC after that.
+  If you set a session length, the plugin asks again when it runs out instead of replaying the cached passphrase.
+- Nothing sends while "Status: locked": a locked device drops everything except the passphrase.
 
 ## Dependencies
 
-- ATAK-CIV 5.5.0+, Android 5.0+, Bluetooth LE
-- no.nordicsemi.android:ble, usb-serial-for-android, protobuf-javalite, kotlinx-coroutines
+- ATAK-CIV 5.9.0+, Android 7.0+ (API 24), Bluetooth LE
+- org.meshtastic:takpacket-sdk, no.nordicsemi.android:ble, usb-serial-for-android, protobuf-javalite, kotlinx-coroutines
 
 ## License
 

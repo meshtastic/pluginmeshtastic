@@ -559,10 +559,19 @@
                                 android:paddingBottom="8dp" />
 
                             <Button
+                                android:id="@+id/btn_lockdown_toggle"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Enable Lockdown"
+                                android:textColor="#FFFFFF"
+                                android:visibility="gone" />
+
+                            <Button
                                 android:id="@+id/btn_lock_now"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:text="Lock Now"
+                                android:visibility="gone"
                                 android:textColor="#FFFFFF"
                                 android:backgroundTint="#FFCC3333" />
 

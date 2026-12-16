@@ -188,14 +188,17 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     interface AtakMessageHandler {
         fun onAtakPluginMessage(data: ByteArray, fromNode: String?)
         fun onAtakForwarderMessage(data: ByteArray, fromNode: String?)
+
+        /** Port 78: a TAKPacket-SDK wire payload (single frame or fragment). */
+        fun onAtakPluginV2Message(data: ByteArray, fromNode: String?) {}
     }
     
     
     // Lockdown coordinator — drives the passphrase / Lock Now flows when the connected
     // device runs a MESHTASTIC_LOCKDOWN-hardened firmware build.
     private val lockdownSender = object : LockdownSender {
-        override fun sendLockdownPassphrase(passphrase: String, boots: Int, hours: Int) {
-            this@MeshtasticManager.sendLockdownPassphrase(passphrase, boots, hours)
+        override fun sendLockdownAuth(passphrase: String, boots: Int, hours: Int, sessionSeconds: Int, disable: Boolean) {
+            this@MeshtasticManager.sendLockdownAuth(passphrase, boots, hours, sessionSeconds, disable)
         }
         override fun sendLockNow() {
             this@MeshtasticManager.sendLockNow()
@@ -205,7 +208,13 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
             usbInterface?.let { return "usb:${it.devicePath.ifEmpty { "default" }}" }
             return null
         }
+        override fun onSessionAuthorized() {
+            this@MeshtasticManager.onLockdownSessionAuthorized()
+        }
     }
+
+    /** Set after a lockdown unlock: the next config-complete is the unredacted re-fetch. */
+    @Volatile private var pendingPostUnlockRefresh = false
     val lockdownCoordinator: LockdownCoordinator = LockdownCoordinator(context, lockdownSender)
 
     init {
@@ -215,7 +224,23 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     /**
      * Connect to Meshtastic device via Bluetooth
      */
+    private var lastBluetoothAddress: String? = null
+    private var lastBluetoothConnectAt = 0L
+
     fun connectBluetooth(deviceAddress: String) {
+        // Auto-reconnect and the UI can both ask for the same device moments apart.
+        // Tearing down a link that is still coming up restarts the config download
+        // half way through, so ignore the repeat.
+        val state = _connectionState.value
+        val now = System.currentTimeMillis()
+        if (deviceAddress == lastBluetoothAddress && bluetoothInterface != null &&
+            (state == ConnectionState.CONNECTED || state == ConnectionState.CONFIGURED ||
+             (state == ConnectionState.CONNECTING && now - lastBluetoothConnectAt < 20_000))) {
+            Log.i(TAG, "Already connected or connecting to $deviceAddress, ignoring repeat request")
+            return
+        }
+        lastBluetoothAddress = deviceAddress
+        lastBluetoothConnectAt = now
         Log.i(TAG, "Connecting to Bluetooth device: $deviceAddress")
         setConnectionState(ConnectionState.CONNECTING)
         
@@ -399,6 +424,58 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     }
     
     /**
+     * Send one TAKPacket-SDK wire payload (a single frame, or one fragment of a burst)
+     * on ATAK_PLUGIN_V2 (port 78).
+     */
+    fun sendAtakPluginV2Message(
+        data: ByteArray,
+        destNode: UInt? = null,
+        wantAck: Boolean = true,
+        onResult: ((AckResult) -> Unit)? = null
+    ) {
+        val fromNode = myNodeInfo?.myNodeNum
+        val packet = MeshProtos.createAtakPluginV2Packet(data, destNode, fromNode, wantAck)
+        sendPacketWithErrorDetails(packet, onResult)
+    }
+
+    /**
+     * Whether the connected radio's firmware carries TAK traffic as TAKPacketV2 on port 78
+     * (2.8.0 and later). Older firmware, and a version we could not read, use the legacy
+     * ports 72/257.
+     */
+    fun supportsTakV2(): Boolean {
+        val version = deviceMetadata?.firmwareVersion ?: return false
+        val parts = version.split('.')
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: return false
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: return false
+        return major > 2 || (major == 2 && minor >= 8)
+    }
+
+    /** Whether the primary channel uses AES-CCM (AEAD), which leaves less room per frame. */
+    fun primaryChannelUsesAead(): Boolean =
+        channelDatabase.values.firstOrNull {
+            it.role == com.geeksville.mesh.ChannelProtos.Channel.Role.PRIMARY
+        }?.settings?.useAead ?: false
+
+    /**
+     * True while the device has lockdown on and this connection has not proven the
+     * passphrase. The firmware then redacts everything it sends and drops everything
+     * except the passphrase, so nothing should be read from or written to it.
+     *
+     * The LockdownStatus only arrives after the config stream, so until it does a
+     * DeviceMetadata with no firmware version (the firmware blanks it for an
+     * unauthorized client) is taken as the same signal.
+     */
+    fun isLockdownGated(): Boolean {
+        if (lockdownCoordinator.isGated) return true
+        if (lockdownCoordinator.state.value is LockdownState.None) {
+            val metadata = deviceMetadata
+            if (metadata != null && metadata.firmwareVersion.isEmpty()) return true
+        }
+        return false
+    }
+
+    /**
      * Send ATAK Forwarder message (port 257) with acknowledgment callback
      */
     fun sendAtakForwarderMessage(data: ByteArray, destNode: UInt? = null, onAck: ((Boolean) -> Unit)? = null) {
@@ -427,6 +504,11 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         if (_connectionState.value != ConnectionState.CONFIGURED) {
             Log.w(TAG, "Not ready to send, state: ${_connectionState.value}")
             onResult?.invoke(AckResult(success = false, errorReason = "Device not configured"))
+            return
+        }
+        if (isLockdownGated()) {
+            Log.w(TAG, "Device is locked; not sending port ${packet.portNum} packet")
+            onResult?.invoke(AckResult(success = false, errorReason = "Device is locked - enter the lockdown passphrase"))
             return
         }
         
@@ -459,6 +541,11 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     private fun sendPacket(packet: MeshProtos.DataPacket, onAck: ((Boolean) -> Unit)? = null) {
         if (_connectionState.value != ConnectionState.CONFIGURED) {
             Log.w(TAG, "Not ready to send, state: ${_connectionState.value}")
+            onAck?.invoke(false)
+            return
+        }
+        if (isLockdownGated()) {
+            Log.w(TAG, "Device is locked; not sending port ${packet.portNum} packet")
             onAck?.invoke(false)
             return
         }
@@ -1291,6 +1378,10 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
                         Log.i(TAG, "Received ATAK Plugin message")
                         notifyAtakPluginMessage(packet.bytes, packet.from?.toString())
                     }
+                    MeshProtos.PORTNUMS_ATAK_PLUGIN_V2 -> {
+                        Log.i(TAG, "Received ATAK Plugin V2 message (${packet.bytes.size} bytes)")
+                        notifyAtakPluginV2Message(packet.bytes, packet.from?.toString())
+                    }
                     MeshProtos.PORTNUMS_ATAK_FORWARDER -> {
                         Log.i(TAG, "Received ATAK Forwarder message")
                         notifyAtakForwarderMessage(packet.bytes, packet.from?.toString())
@@ -1367,15 +1458,29 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
                 Log.i(TAG, "Configuration complete: ${fromRadio.configCompleteId}")
                 isConfigurationReceived = true // Mark that we have received configuration
                 
-                // Notify config manager if it's waiting for config complete
-                configManager?.handleConfigComplete(fromRadio.configCompleteId)
+                // While a lockdown device has not authorized this connection, the config it
+                // just sent is redacted placeholders: do not analyze it or write anything
+                // back. The same steps run after the unlock, on the re-fetched config.
+                val gated = isLockdownGated()
+                if (gated) {
+                    Log.i(TAG, "Device is locked: config is redacted, deferring configuration until unlocked")
+                } else {
+                    // Notify config manager if it's waiting for config complete
+                    configManager?.handleConfigComplete(fromRadio.configCompleteId)
+                }
                 
                 // Update connection state if appropriate
                 if (_connectionState.value == ConnectionState.CONNECTED) {
                     Log.i(TAG, "Radio is ready (received myInfo), device configured")
                     radioReadyTimeoutJob?.cancel() // Cancel timeout since we got myInfo
-                    configManager?.analyzeTakConfigurationNeeds()
                     _connectionState.value = ConnectionState.CONFIGURED
+                }
+                // The BLE link can report CONFIGURED before the config download ends, so
+                // do not key this on the state. It runs once per connection, on real
+                // (unredacted) config: straight away, or after a lockdown unlock.
+                if (!gated) {
+                    pendingPostUnlockRefresh = false
+                    configManager?.analyzeTakConfigurationNeeds()
                 }
             }
             
@@ -1429,6 +1534,8 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
                     Log.d(TAG, "Packet 0x${ackId.toLong().and(0xFFFFFFFFL).toString(16)} acknowledged")
                     pending.callback?.invoke(true)
                     pending.enhancedCallback?.invoke(AckResult(success = true, errorCode = 0))
+                } else if (configManager?.handleAdminAck(ackId.toUInt()) == true) {
+                    // Acknowledgement of a settings change sent by the config manager.
                 } else if (chunkInfo == null) {
                     Log.w(TAG, "Received ACK for unknown packet 0x${ackId.toLong().and(0xFFFFFFFFL).toString(16)} - packet may have timed out or was never sent")
                 }
@@ -1449,6 +1556,19 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         }
     }
     
+    /**
+     * Notify handlers of ATAK Plugin V2 message (port 78)
+     */
+    private fun notifyAtakPluginV2Message(data: ByteArray, fromNode: String?) {
+        atakMessageHandlers.forEach { handler ->
+            try {
+                handler.onAtakPluginV2Message(data, fromNode)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error in ATAK Plugin V2 message handler", e)
+            }
+        }
+    }
+
     /**
      * Notify handlers of ATAK Forwarder message
      */
@@ -1471,11 +1591,17 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         // Reset per-connection lockdown state. Firmware requires re-auth on every new
         // connection, even if the device's storage is already unlocked.
         lockdownCoordinator.onConnect()
+        pendingPostUnlockRefresh = false
+        // Drop the previous connection's metadata: a blank firmware version in the new
+        // one is how a locked device is recognised before its LockdownStatus arrives.
+        deviceMetadata = null
 
         // Update connection state to CONNECTED
         _connectionState.value = ConnectionState.CONNECTED
 
-        // Initialize configuration manager
+        // Initialize configuration manager (stopping any work left over from the
+        // previous connection, which would otherwise keep writing settings)
+        configManager?.cleanup()
         configManager = MeshtasticConfigManager(this)
         
         // Get saved channel password from UI and pass it to config manager
@@ -1647,28 +1773,46 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     //   - decoded payload (not encrypted)
     //   - pki_encrypted == false               (firmware drops PKI-encrypted ToRadio while locked)
     //   - hop_limit / hop_start == 7, priority == RELIABLE
-    fun sendLockdownPassphrase(passphrase: String, boots: Int, hours: Int) {
+    fun sendLockdownAuth(passphrase: String, boots: Int, hours: Int, sessionSeconds: Int, disable: Boolean) {
         val myNum = myNodeInfo?.myNodeNum?.toInt()
         if (myNum == null) {
             Log.w(TAG, "Cannot send lockdown passphrase: myNodeInfo not yet received")
             return
         }
-        val validUntilEpoch: Int = if (hours > 0) {
-            // Absolute Unix-epoch seconds; firmware compares with its RTC.
-            ((System.currentTimeMillis() / 1000L) + hours.toLong() * 3600L).toInt()
-        } else {
-            0
-        }
-        val lockdownAuth = AdminProtos.LockdownAuth.newBuilder()
+        val builder = AdminProtos.LockdownAuth.newBuilder()
             .setPassphrase(ByteString.copyFrom(passphrase.toByteArray(Charsets.UTF_8)))
-            .setBootsRemaining(boots.coerceAtLeast(0))
-            .setValidUntilEpoch(validUntilEpoch)
-            .setLockNow(false)
-            .build()
+        if (disable) {
+            // The passphrase proves ownership; the TTL fields are ignored by the firmware.
+            builder.setDisable(true)
+        } else {
+            val validUntilEpoch: Int = if (hours > 0) {
+                // Absolute Unix-epoch seconds; firmware compares with its RTC.
+                ((System.currentTimeMillis() / 1000L) + hours.toLong() * 3600L).toInt()
+            } else {
+                0
+            }
+            builder
+                .setBootsRemaining(boots.coerceIn(0, LockdownCoordinator.MAX_BOOTS))
+                .setValidUntilEpoch(validUntilEpoch)
+                .setMaxSessionSeconds(sessionSeconds.coerceAtLeast(0))
+        }
         val adminMsg = AdminProtos.AdminMessage.newBuilder()
-            .setLockdownAuth(lockdownAuth)
+            .setLockdownAuth(builder.build())
             .build()
-        sendLockdownAdmin(myNum, adminMsg.toByteArray(), label = "passphrase")
+        sendLockdownAdmin(myNum, adminMsg.toByteArray(), label = if (disable) "disable" else "passphrase")
+    }
+
+    /**
+     * The device has just authorized this connection. Everything received so far was
+     * redacted, so ask for the whole config again; the config-complete handler then runs
+     * the TAK configuration check that was skipped while locked.
+     */
+    private fun onLockdownSessionAuthorized() {
+        if (_connectionState.value != ConnectionState.CONFIGURED &&
+            _connectionState.value != ConnectionState.CONNECTED) return
+        Log.i(TAG, "Lockdown session authorized, re-requesting unredacted configuration")
+        pendingPostUnlockRefresh = true
+        sendConfigRequest()
     }
 
     fun sendLockNow() {
@@ -1715,7 +1859,7 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         }
     }
 
-    private fun sendConfigRequest() {
+    internal fun sendConfigRequest() {
         // Send wantConfig request to fetch device configuration
         // Using same approach as official Meshtastic-Android app
         val CONFIG_NONCE = 69420
@@ -1833,6 +1977,11 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         
         if (_connectionState.value != ConnectionState.CONFIGURED) {
             Log.w(TAG, "Not ready to send chunks, state: ${_connectionState.value}")
+            onComplete?.invoke(false, requestId)
+            return requestId
+        }
+        if (isLockdownGated()) {
+            Log.w(TAG, "Device is locked; not sending chunks")
             onComplete?.invoke(false, requestId)
             return requestId
         }

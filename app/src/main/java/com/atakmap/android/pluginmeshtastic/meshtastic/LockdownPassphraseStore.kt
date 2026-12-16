@@ -10,6 +10,8 @@ data class StoredPassphrase(
     val passphrase: String,
     val boots: Int,
     val hours: Int,
+    /** LockdownAuth.max_session_seconds the operator chose; 0 = no per-session cap. */
+    val sessionSeconds: Int = 0,
 )
 
 /**
@@ -56,15 +58,17 @@ class LockdownPassphraseStore(context: Context) {
         val passphrase = prefs.getString("${key}_passphrase", null) ?: return null
         val boots = prefs.getInt("${key}_boots", DEFAULT_BOOTS)
         val hours = prefs.getInt("${key}_hours", 0)
-        return StoredPassphrase(passphrase, boots, hours)
+        val sessionSeconds = prefs.getInt("${key}_session_seconds", 0)
+        return StoredPassphrase(passphrase, boots, hours, sessionSeconds)
     }
 
-    fun savePassphrase(deviceAddress: String, passphrase: String, boots: Int, hours: Int) {
+    fun savePassphrase(deviceAddress: String, passphrase: String, boots: Int, hours: Int, sessionSeconds: Int = 0) {
         val key = sanitizeKey(deviceAddress)
         prefs.edit()
             .putString("${key}_passphrase", passphrase)
             .putInt("${key}_boots", boots)
             .putInt("${key}_hours", hours)
+            .putInt("${key}_session_seconds", sessionSeconds)
             .apply()
     }
 
@@ -74,6 +78,7 @@ class LockdownPassphraseStore(context: Context) {
             .remove("${key}_passphrase")
             .remove("${key}_boots")
             .remove("${key}_hours")
+            .remove("${key}_session_seconds")
             .apply()
     }
 
