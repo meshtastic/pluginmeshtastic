@@ -515,6 +515,8 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         // Initialize settings tab elements
         channelPasswordField = templateView.findViewById(R.id.channel_password);
         savePasswordButton = templateView.findViewById(R.id.btn_save_password);
+        bindRelaySwitch(R.id.switch_relay_to_server, PREF_RELAY_TO_SERVER);
+        bindRelaySwitch(R.id.switch_relay_from_server, PREF_RELAY_FROM_SERVER);
         
         // Initialize device metadata elements
         deviceMetadataCard = templateView.findViewById(R.id.device_metadata_card);
@@ -921,6 +923,24 @@ public class MeshtasticDropDownReceiver extends DropDownReceiver implements Drop
         } else {
             return String.format("%dm", minutes);
         }
+    }
+
+    /** Relay CoT received from the mesh to every connected TAK Server. */
+    public static final String PREF_RELAY_TO_SERVER = "plugin.meshtastic.relay_to_server";
+    /** Relay CoT received from a connected TAK Server onto the mesh. */
+    public static final String PREF_RELAY_FROM_SERVER = "plugin.meshtastic.relay_from_server";
+
+    /** Tie a Settings-tab switch to a boolean in ATAK's default shared preferences. */
+    private void bindRelaySwitch(int viewId, final String key) {
+        android.widget.Switch relaySwitch = templateView.findViewById(viewId);
+        if (relaySwitch == null) return;
+        final android.content.SharedPreferences prefs = android.preference.PreferenceManager
+                .getDefaultSharedPreferences(getMapView().getContext());
+        relaySwitch.setChecked(prefs.getBoolean(key, false));
+        relaySwitch.setOnCheckedChangeListener((button, isChecked) -> {
+            prefs.edit().putBoolean(key, isChecked).apply();
+            Log.i(TAG, key + " set to " + isChecked);
+        });
     }
 
     private void applyChannelPassword(String password) {

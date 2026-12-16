@@ -24,6 +24,7 @@ No standalone Meshtastic Android app required.
 - Legacy fallback for firmware 2.7 and older: TAKPacket on port 72 + chunked GZIP on port 257
   (both are still received on any firmware)
 - Auto-reconnect and queue-aware sending
+- Optional TAK Server relay (Settings tab): mesh CoT to connected TAK Servers, and server CoT onto the mesh
 - Lockdown (firmware built with `-DMESHTASTIC_ENABLE_LOCKDOWN=1`): turn it on or off from the
   Settings tab, unlock with auto-replay on reconnect, per-session time limit, Lock Now
 

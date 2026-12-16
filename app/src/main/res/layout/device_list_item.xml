@@ -3,16 +3,16 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:padding="12dp"
+    android:padding="8dp"
     android:background="?android:attr/selectableItemBackground">
 
     <!-- Device Icon -->
     <ImageView
         android:id="@+id/device_icon"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
         android:layout_gravity="center_vertical"
-        android:layout_marginEnd="12dp"
+        android:layout_marginEnd="8dp"
         android:src="@drawable/ic_bluetooth"
         android:tint="#FF0099FF" />
 
@@ -41,16 +41,14 @@
             android:textSize="12sp"
             android:textColor="#FFAAAAAA" />
 
-    </LinearLayout>
+        <TextView
+            android:id="@+id/device_rssi"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="RSSI: -50 dBm"
+            android:textSize="11sp"
+            android:textColor="#FF888888" />
 
-    <!-- RSSI -->
-    <TextView
-        android:id="@+id/device_rssi"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center_vertical"
-        android:text="RSSI: -50 dBm"
-        android:textSize="11sp"
-        android:textColor="#FF888888" />
+    </LinearLayout>
 
 </LinearLayout>

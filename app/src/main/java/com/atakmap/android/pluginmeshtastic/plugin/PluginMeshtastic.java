@@ -161,6 +161,7 @@ public class PluginMeshtastic implements IPlugin,
             meshtasticBridge.attemptAutoReconnect();
 
             CommsMapComponent.getInstance().registerPreSendProcessor(this);
+            CommsMapComponent.getInstance().addOnCotEventListener(serverCotListener);
         }
     }
 
@@ -188,6 +189,7 @@ public class PluginMeshtastic implements IPlugin,
         // Registering null does not clear it, and a stale processor blocks the next
         // instance of the plugin from registering (ATAK keeps the first one).
         CommsMapComponent.getInstance().unregisterPreSendProcessor(this);
+        CommsMapComponent.getInstance().removeOnCotEventListener(serverCotListener);
 
     }
 
@@ -299,7 +301,7 @@ public class PluginMeshtastic implements IPlugin,
             if (cotEvent.isValid()) {
                 Log.i(TAG, "Valid CoT event parsed, type: " + cotEvent.getType() + ", UID: " + cotEvent.getUID());
                 // Dispatch to ATAK's internal system
-                CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+                deliverFromMesh(cotEvent);
                 Log.i(TAG, "CoT event dispatched to ATAK successfully");
             } else {
                 Log.e(TAG, "Invalid CoT event - failed to parse or validate");
@@ -329,7 +331,7 @@ public class PluginMeshtastic implements IPlugin,
                 return;
             }
             Log.i(TAG, "TAK V2 CoT from " + fromNode + ": type=" + cotEvent.getType() + ", uid=" + cotEvent.getUID());
-            CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+            deliverFromMesh(cotEvent);
         } catch (Exception e) {
             Log.e(TAG, "Error dispatching TAK V2 CoT", e);
         }
@@ -405,7 +407,7 @@ public class PluginMeshtastic implements IPlugin,
 
             if (cotEvent.isValid()) {
                 Log.i(TAG, "Valid ATAK Forwarder CoT event parsed, type: " + cotEvent.getType() + ", UID: " + cotEvent.getUID());
-                CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+                deliverFromMesh(cotEvent);
                 Log.i(TAG, "ATAK Forwarder CoT event dispatched to ATAK successfully");
             } else {
                 Log.e(TAG, "Invalid ATAK Forwarder CoT event - failed to parse or validate");
@@ -512,7 +514,7 @@ public class PluginMeshtastic implements IPlugin,
             if (cotEvent.isValid()) {
                 Log.i(TAG, "Valid GeoChat event parsed, type: " + cotEvent.getType() + ", UID: " + cotEvent.getUID());
                 // Dispatch to ATAK's internal system
-                CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+                deliverFromMesh(cotEvent);
                 Log.i(TAG, "GeoChat event dispatched to ATAK successfully");
             } else {
                 Log.e(TAG, "Invalid GeoChat event - failed to parse or validate");
@@ -524,9 +526,98 @@ public class PluginMeshtastic implements IPlugin,
         }
     }
 
+    // ---- TAK Server relay -------------------------------------------------------
+
+    /** UIDs relayed in either direction, with when; stops an event bouncing back. */
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> recentlyRelayed =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long RELAY_ECHO_WINDOW_MS = 10_000;
+
+    private boolean relayEnabled(String key) {
+        if (mapView == null) return false;
+        return android.preference.PreferenceManager
+                .getDefaultSharedPreferences(mapView.getContext()).getBoolean(key, false);
+    }
+
+    private boolean wasRecentlyRelayed(String uid) {
+        if (uid == null) return false;
+        Long at = recentlyRelayed.get(uid);
+        return at != null && System.currentTimeMillis() - at < RELAY_ECHO_WINDOW_MS;
+    }
+
+    private void markRelayed(String uid) {
+        if (uid == null) return;
+        long now = System.currentTimeMillis();
+        if (recentlyRelayed.size() > 500) {
+            recentlyRelayed.values().removeIf(at -> now - at >= RELAY_ECHO_WINDOW_MS);
+        }
+        recentlyRelayed.put(uid, now);
+    }
+
+    private boolean isSelfUid(String uid) {
+        return uid != null && mapView != null && mapView.getSelfMarker() != null
+                && uid.equals(mapView.getSelfMarker().getUID());
+    }
+
+    /**
+     * Hand a CoT event that arrived over the mesh to ATAK and, when "Relay to Server"
+     * is on, to every connected TAK Server.
+     */
+    private void deliverFromMesh(CotEvent cotEvent) {
+        CotMapComponent.getInternalDispatcher().dispatch(cotEvent);
+
+        if (!relayEnabled(MeshtasticDropDownReceiver.PREF_RELAY_TO_SERVER)) return;
+        String uid = cotEvent.getUID();
+        if (isSelfUid(uid)) return;
+        if (wasRecentlyRelayed(uid)) {
+            Log.d(TAG, "Not relaying to server, just relayed: uid=" + uid);
+            return;
+        }
+        // Marked first: the send passes back through processCotEvent() below, which
+        // must not put it on the mesh again.
+        markRelayed(uid);
+        try {
+            CotMapComponent.getExternalDispatcher()
+                    .dispatchToBroadcast(cotEvent, com.atakmap.commoncommo.CoTSendMethod.TAK_SERVER);
+            Log.i(TAG, "Relayed mesh CoT to TAK Server(s): type=" + cotEvent.getType() + ", uid=" + uid);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to relay mesh CoT to TAK Server", e);
+        }
+    }
+
+    /** CoT arriving from ATAK's network inputs; only TAK Server traffic is relayed. */
+    private final com.atakmap.comms.CotServiceRemote.CotEventListener serverCotListener =
+            (cotEvent, extra) -> {
+                try {
+                    if (cotEvent == null || extra == null || meshtasticBridge == null) return;
+                    if (extra.getString("serverFrom") == null) return; // not from a TAK Server
+                    if (!relayEnabled(MeshtasticDropDownReceiver.PREF_RELAY_FROM_SERVER)) return;
+                    if (meshtasticBridge.getConnectionState() != MeshtasticManager.ConnectionState.CONFIGURED
+                            || meshtasticBridge.isLockdownGated()) return;
+                    String uid = cotEvent.getUID();
+                    if (isSelfUid(uid)) return;
+                    if (wasRecentlyRelayed(uid)) {
+                        Log.d(TAG, "Not relaying to mesh, just relayed: uid=" + uid);
+                        return;
+                    }
+                    markRelayed(uid);
+                    Log.i(TAG, "Relaying TAK Server CoT to mesh: type=" + cotEvent.getType() + ", uid=" + uid);
+                    sendToMesh(cotEvent);
+                } catch (Exception e) {
+                    Log.e(TAG, "Failed to relay TAK Server CoT to mesh", e);
+                }
+            };
+
     @Override
     public void processCotEvent(CotEvent cotEvent, String[] strings) {
         if (cotEvent == null || meshtasticBridge == null) return;
+
+        // An event this plugin just relayed (mesh to server) comes back through here
+        // on its way out; it is already on the mesh.
+        if (wasRecentlyRelayed(cotEvent.getUID())) {
+            Log.d(TAG, "Skipping relayed CoT in pre-send: uid=" + cotEvent.getUID());
+            return;
+        }
         
         // Check if Bluetooth is connected and configured before processing
         MeshtasticManager.ConnectionState connectionState = 
@@ -543,6 +634,11 @@ public class PluginMeshtastic implements IPlugin,
             return;
         }
 
+        sendToMesh(cotEvent);
+    }
+
+    /** Put one CoT event on the mesh, in the form the connected firmware understands. */
+    private void sendToMesh(CotEvent cotEvent) {
         String cotType = cotEvent.getType();
         String cotUid = cotEvent.getUID();
         

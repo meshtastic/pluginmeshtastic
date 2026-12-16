@@ -47,123 +47,119 @@
                     android:id="@+id/tab_connection"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:orientation="vertical">
+                    android:orientation="horizontal"
+                    android:baselineAligned="false">
 
-                    <!-- Connection Status -->
-                    <TextView
-                        android:id="@+id/connection_status"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Status: Disconnected"
-                        android:textSize="14sp"
-                        android:textColor="#FFFF0000"
-                        android:gravity="center"
-                        android:paddingBottom="8dp" />
-
-                    <!-- Control Buttons Row 1 -->
+                    <!-- Left column: status and controls -->
                     <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:paddingBottom="4dp">
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="2"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/connection_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Status: Disconnected"
+                            android:textSize="13sp"
+                            android:textColor="#FFFF0000"
+                            android:paddingBottom="6dp" />
 
                         <Button
                             android:id="@+id/btn_scan"
-                            android:layout_width="0dp"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
                             android:text="Scan Bluetooth"
+                            android:textSize="12sp"
+                            android:maxLines="1"
                             android:textColor="#FFFFFF"
-                            android:backgroundTint="#FF0066CC"
-                            android:layout_marginEnd="4dp" />
+                            android:backgroundTint="#FF0066CC" />
 
                         <Button
                             android:id="@+id/btn_connect_usb"
-                            android:layout_width="0dp"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
                             android:text="Connect USB"
+                            android:textSize="12sp"
+                            android:maxLines="1"
                             android:textColor="#FFFFFF"
-                            android:backgroundTint="#FF6600CC"
-                            android:layout_marginStart="4dp" />
-
-                    </LinearLayout>
-
-                    <!-- Control Buttons Row 2 -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:paddingBottom="8dp">
+                            android:backgroundTint="#FF6600CC" />
 
                         <Button
                             android:id="@+id/btn_disconnect"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:text="Disconnect"
+                            android:textSize="12sp"
+                            android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:backgroundTint="#FFCC0000"
                             android:enabled="false" />
 
+                        <ProgressBar
+                            android:id="@+id/scan_progress"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:indeterminate="true"
+                            android:visibility="gone" />
+
+                        <TextView
+                            android:id="@+id/status_text"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Ready to scan"
+                            android:textSize="12sp"
+                            android:textColor="#FFAAAAAA"
+                            android:paddingTop="4dp" />
+
                     </LinearLayout>
-
-                    <!-- Scan Progress -->
-                    <ProgressBar
-                        android:id="@+id/scan_progress"
-                        style="?android:attr/progressBarStyleHorizontal"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:indeterminate="true"
-                        android:visibility="gone"
-                        android:paddingBottom="8dp" />
-
-                    <!-- Status Text -->
-                    <TextView
-                        android:id="@+id/status_text"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Ready to scan"
-                        android:textSize="12sp"
-                        android:textColor="#FFAAAAAA"
-                        android:paddingBottom="8dp" />
 
                     <!-- Divider -->
                     <View
-                        android:layout_width="match_parent"
-                        android:layout_height="1dp"
+                        android:layout_width="1dp"
+                        android:layout_height="match_parent"
                         android:background="#FF444444"
-                        android:layout_marginBottom="8dp" />
+                        android:layout_marginStart="8dp"
+                        android:layout_marginEnd="8dp" />
 
-                    <!-- Device List Header -->
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Available Devices"
-                        android:textSize="16sp"
-                        android:textColor="#FFFFFF"
-                        android:textStyle="bold"
-                        android:paddingBottom="8dp" />
+                    <!-- Right column: available devices -->
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="3"
+                        android:orientation="vertical">
 
-                    <!-- Device List -->
-                    <ListView
-                        android:id="@+id/device_list"
-                        android:layout_width="match_parent"
-                        android:layout_height="0dp"
-                        android:layout_weight="1"
-                        android:divider="#FF444444"
-                        android:dividerHeight="1dp"
-                        android:scrollbars="vertical"
-                        android:fadeScrollbars="false" />
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Available Devices"
+                            android:textSize="14sp"
+                            android:textColor="#FFFFFF"
+                            android:textStyle="bold"
+                            android:paddingBottom="4dp" />
 
-                    <!-- Info Text -->
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Tap a device to connect"
-                        android:textSize="11sp"
-                        android:textColor="#FF888888"
-                        android:gravity="center"
-                        android:paddingTop="8dp" />
+                        <ListView
+                            android:id="@+id/device_list"
+                            android:layout_width="match_parent"
+                            android:layout_height="0dp"
+                            android:layout_weight="1"
+                            android:divider="#FF444444"
+                            android:dividerHeight="1dp"
+                            android:scrollbars="vertical"
+                            android:fadeScrollbars="false" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Tap a device to connect"
+                            android:textSize="11sp"
+                            android:textColor="#FF888888"
+                            android:gravity="center"
+                            android:paddingTop="4dp" />
+
+                    </LinearLayout>
 
                 </LinearLayout>
 
@@ -528,6 +524,58 @@
                                 android:text="Save Password"
                                 android:textColor="#FFFFFF"
                                 android:backgroundTint="#FF0066CC" />
+
+                        </LinearLayout>
+
+                        <!-- TAK Server relay -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:background="#FF2A2A2A"
+                            android:padding="12dp"
+                            android:layout_marginBottom="8dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="TAK Server Relay"
+                                android:textSize="16sp"
+                                android:textColor="#FFFFFF"
+                                android:textStyle="bold"
+                                android:paddingBottom="4dp" />
+
+                            <Switch
+                                android:id="@+id/switch_relay_to_server"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Relay to Server"
+                                android:textSize="14sp"
+                                android:textColor="#FFFFFF" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Send CoT received from the mesh to all connected TAK Servers"
+                                android:textSize="12sp"
+                                android:textColor="#FFAAAAAA"
+                                android:paddingBottom="8dp" />
+
+                            <Switch
+                                android:id="@+id/switch_relay_from_server"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Relay from Server"
+                                android:textSize="14sp"
+                                android:textColor="#FFFFFF" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Send CoT received from connected TAK Servers out over the mesh. A busy server can saturate a LoRa channel."
+                                android:textSize="12sp"
+                                android:textColor="#FFAAAAAA"
+                                android:paddingBottom="8dp" />
 
                         </LinearLayout>
 
