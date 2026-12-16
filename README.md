@@ -11,13 +11,14 @@ No standalone Meshtastic Android app required.
 | Meshtastic Android app required | no | yes |
 | Process boundary | runs inside ATAK | bridges across two apps |
 | Provisioning | self-contained | through the Meshtastic app |
-| Lockdown firmware | supported | not yet |
+| Lockdown firmware (nRF52 builds) | supported | not yet |
 
 ## Features
 
 - Direct BLE / USB-Serial PhoneAPI client (no IMeshService dependency)
-- One-tap TAK-optimized device config (SHORT_TURBO, LOCAL_ONLY, no telemetry, US region)
-- PSK channel setup from a password
+- Automatic TAK device config on connect: role TAK, rebroadcast LOCAL_ONLY, US region,
+  SHORT_FAST preset, hop limit 6, MQTT and telemetry broadcasts off
+- PSK channel setup from a password (primary channel "TAK", key = SHA-256 of the password)
 - TAK traffic as TAKPacketV2 on port 78 (firmware 2.8+), converted and zstd-compressed by
   [TAKPacket-SDK](https://github.com/meshtastic/TAKPacket-SDK); oversize events go out as a fragment burst
 - Legacy fallback for firmware 2.7 and older: TAKPacket on port 72 + chunked GZIP on port 257
@@ -39,14 +40,17 @@ Meshtastic Android app.
 1. Install the APK, enable the plugin in ATAK.
 2. Connection tab → Scan → pick your device.
 3. Settings tab → set channel password.
-4. Plugin auto-applies TAK config; the device reboots once and comes back ready.
+4. Plugin auto-applies TAK config; the device reboots once or twice and comes back ready.
+
+Every radio that should talk to each other needs the same channel password.
+The first connection to a radio asks for its Bluetooth pairing PIN.
 
 ## Build
 
 Requires the ATAK CIV SDK (5.9), JDK 17 and the Android SDK (platform 35).
 
 ```
-cp template.local.properties local.properties   # fill sdk.dir + takdev.plugin
+cp template.local.properties local.properties   # fill sdk.dir, takdev.plugin and sdk.path (ATAK SDK folder)
 ./gradlew :app:assembleCivDebug
 ./gradlew :app:testCivDebugUnitTest
 ```
@@ -56,7 +60,8 @@ To pick up newer Meshtastic protobufs: `scripts/sync-protos.sh /path/to/protobuf
 ## Troubleshooting
 
 - Stuck on "Connecting…": confirm the radio is on and not paired to the Meshtastic Android app or another client (BLE allows only one).
-- Region wrong after auto-config: the plugin defaults to US. Edit `MeshtasticConfigManager.setRegion(...)` to change.
+- Region or preset wrong after auto-config: the plugin always sets US / SHORT_FAST. To change them, edit the
+  LoRa section in `MeshtasticConfigManager.kt` (the check in `analyzeTakConfigurationNeeds` and the values sent).
 - Lockdown device wants a passphrase: the dialog appears the first time; the plugin caches it (encrypted) per BLE MAC after that.
   If you set a session length, the plugin asks again when it runs out instead of replaying the cached passphrase.
 - Nothing sends while "Status: locked": a locked device drops everything except the passphrase.
