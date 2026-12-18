@@ -134,7 +134,7 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     private var isConfigurationReceived = false
     
     // Connection state
-    internal val selfReports = SelfReportFilter()
+    private val selfReports = SelfReportFilter()
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState
     
@@ -433,11 +433,12 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
         data: ByteArray,
         destNode: UInt? = null,
         wantAck: Boolean = true,
+        selfReport: Boolean = false,
         onResult: ((AckResult) -> Unit)? = null
     ) {
         val fromNode = myNodeInfo?.myNodeNum
         val packet = MeshProtos.createAtakPluginV2Packet(data, destNode, fromNode, wantAck)
-        sendPacketWithErrorDetails(packet, onResult)
+        sendPacketWithErrorDetails(packet, onResult, selfReport)
     }
 
     /**
@@ -502,7 +503,11 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     /**
      * Send a data packet with enhanced callback including error details
      */
-    private fun sendPacketWithErrorDetails(packet: MeshProtos.DataPacket, onResult: ((AckResult) -> Unit)? = null) {
+    private fun sendPacketWithErrorDetails(
+        packet: MeshProtos.DataPacket,
+        onResult: ((AckResult) -> Unit)? = null,
+        selfReport: Boolean = false
+    ) {
         if (_connectionState.value != ConnectionState.CONFIGURED) {
             Log.w(TAG, "Not ready to send, state: ${_connectionState.value}")
             onResult?.invoke(AckResult(success = false, errorReason = "Device not configured"))
@@ -513,7 +518,11 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
             onResult?.invoke(AckResult(success = false, errorReason = "Device is locked - enter the lockdown passphrase"))
             return
         }
-        
+        if (selfReport && !selfReports.shouldSend(packet.bytes)) {
+            Log.d(TAG, "Skipping duplicate TAK V2 self report")
+            return
+        }
+
         // Track packet if acknowledgment is requested
         if (packet.wantAck && onResult != null) {
             val packetIdInt = packet.id.toInt()
