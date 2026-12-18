@@ -500,8 +500,9 @@ class AtakMeshtasticBridge(
      * Send one CoT event as TAKPacketV2 on ATAK_PLUGIN_V2 (port 78), using TAKPacket-SDK
      * to convert and compress it. An event too large for one LoRa frame goes out as a
      * fragment burst, paced against the radio's transmit queue.
+     * Identical single-frame self reports share one send and only the first gets a result.
      */
-    fun sendCotV2(cotXml: String, onResult: ((Boolean) -> Unit)?) {
+    fun sendCotV2(cotXml: String, selfReport: Boolean, onResult: ((Boolean) -> Unit)?) {
         val manager = meshtasticManager
         if (manager == null) {
             onResult?.invoke(false)
@@ -524,9 +525,9 @@ class AtakMeshtasticBridge(
                 val frames = encoded.frames ?: emptyList()
                 when (if (frames.isEmpty()) null else encoded.outcome) {
                     org.meshtastic.tak.MeshEncodeResult.Outcome.SINGLE_FRAME -> {
-                        Log.i(TAG, "TAK V2: sending ${frames[0].size} bytes on port 78" +
+                        Log.i(TAG, "TAK V2: encoded ${frames[0].size} bytes on port 78" +
                             if (encoded.remarksStripped) " (remarks dropped to fit)" else "")
-                        manager.sendAtakPluginV2Message(frames[0], null, wantAck = true) { result ->
+                        manager.sendAtakPluginV2Message(frames[0], selfReport = selfReport) { result ->
                             if (!result.success) Log.w(TAG, "TAK V2 send failed: ${result.errorReason}")
                             onResult?.invoke(result.success)
                         }
