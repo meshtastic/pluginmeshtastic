@@ -376,7 +376,7 @@ public class PluginMeshtastic implements IPlugin,
             }
         }
 
-        meshtasticBridge.sendCotV2(cotXml,
+        meshtasticBridge.sendCotV2(cotXml, isSelfUid(cotUid),
             new kotlin.jvm.functions.Function1<Boolean, kotlin.Unit>() {
                 @Override
                 public kotlin.Unit invoke(Boolean success) {

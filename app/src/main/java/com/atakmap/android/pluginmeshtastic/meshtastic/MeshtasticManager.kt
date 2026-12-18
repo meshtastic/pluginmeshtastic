@@ -134,6 +134,7 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
     private var isConfigurationReceived = false
     
     // Connection state
+    internal val selfReports = SelfReportFilter()
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState
     
@@ -328,6 +329,7 @@ class MeshtasticManager(private val context: Context) : RadioCallback {
             }
             ConnectionState.DISCONNECTED -> {
                 Log.i(TAG, "Disconnected")
+                selfReports.reset()
                 // Cancel radio ready timeout
                 radioReadyTimeoutJob?.cancel()
                 radioReadyTimeoutJob = null
