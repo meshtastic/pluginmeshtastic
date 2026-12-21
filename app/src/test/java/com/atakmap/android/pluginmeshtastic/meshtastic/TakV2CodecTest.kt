@@ -1,6 +1,8 @@
 package com.atakmap.android.pluginmeshtastic.meshtastic
 
+import kotlin.time.TestTimeSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -34,6 +36,17 @@ class TakV2CodecTest {
     @Test fun pliRoundTripsInOneFrame() {
         val decoded = roundTrip("pli_full")
         assertTrue(decoded.contains("<contact"))
+    }
+
+    @Test fun pairedSelfReportsKeepDifferentExpiryTimes() {
+        val codec = TakV2Codec()
+        val filter = SelfReportFilter(TestTimeSource())
+        val pli = fixture("pli_full")
+        fun frame(xml: String) = codec.encode(xml).frames!!.single()
+
+        assertTrue(filter.shouldSend(frame(pli)))
+        assertFalse(filter.shouldSend(frame(pli)))
+        assertTrue(filter.shouldSend(frame(pli.replace("15:30:45Z", "15:35:45Z"))))
     }
 
     @Test fun geoChatRoundTripsInOneFrame() {
